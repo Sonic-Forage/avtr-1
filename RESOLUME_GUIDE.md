@@ -35,6 +35,14 @@ From the project root:
 python scripts/run_local_stream.py --ndi --ndi-name "AVTR-1"
 ```
 
+Or using pixi:
+
+```bash
+pixi run -e streamer python scripts/run_local_stream.py --ndi --ndi-name "AVTR-1"
+```
+
+(You can even do `pixi run -e streamer python scripts/run_local_stream.py -- --ndi ...` — the script now tolerates the extra `--` that pixi sometimes inserts.)
+
 This does the magic:
 - Starts the heavy renderer **with direct NDI output** (frames go straight to NDI with almost no extra copies or hops)
 - Starts the streamer (so you still get the browser UI for picking avatars, starting the conversation engine, etc.)
@@ -71,9 +79,9 @@ The NDI feed to Resolume will update in real time with the rendered result.
   python scripts/run_local_stream.py --ndi --ndi-name "MyAvatar"
   ```
 
-- Using pixi (flags are passed after `--`):
+- Using pixi:
   ```bash
-  pixi run -e streamer python scripts/run_local_stream.py -- --ndi --ndi-name "AVTR-1"
+  pixi run -e streamer python scripts/run_local_stream.py --ndi --ndi-name "AVTR-1"
   ```
 
 - If you only want the streamer part (advanced):

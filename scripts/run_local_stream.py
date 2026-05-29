@@ -148,9 +148,17 @@ def main() -> int:
         format="%(asctime)s %(levelname)s orchestrator: %(message)s",
     )
 
-    parser = argparse.ArgumentParser(description="AVTR-1 local interactive orchestrator")
-    parser.add_argument("--ndi", action="store_true", help="Enable lowest-latency NDI output directly from the renderer (best for Resolume)")
-    parser.add_argument("--ndi-name", default="AVTR-1", help="NDI source name")
+    # Handle the common pattern:
+    #   pixi run -e streamer python scripts/run_local_stream.py -- --ndi ...
+    # The extra "--" that pixi inserts often gets passed through.
+    if len(sys.argv) > 1 and sys.argv[1] == "--":
+        sys.argv.pop(1)
+
+    parser = argparse.ArgumentParser(
+        description="AVTR-1 interactive orchestrator (renderer + streamer). Use --ndi for the best latency to Resolume."
+    )
+    parser.add_argument("--ndi", action="store_true", help="Enable lowest-latency NDI output directly from the renderer process (recommended for Resolume)")
+    parser.add_argument("--ndi-name", default="AVTR-1", help="Name of the NDI source that will appear in Resolume")
     args = parser.parse_args()
 
     host = os.environ.get("STREAMER_HOST", "127.0.0.1")
