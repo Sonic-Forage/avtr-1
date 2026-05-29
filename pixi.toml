@@ -76,11 +76,17 @@ cuda-nvcc = ">=12.9.86,<13"
 # cuda-python, kornia, ...). Pixi materializes a separate per-env venv. The
 # editable install of this project root is repeated here so the
 # avaturn_live_streamer package becomes importable in the streamer venv.
+#
+# NDI output (for Resolume etc.):
+#   After `pixi install -e streamer`, also install the NDI SDK from ndi.video
+#   then: pip install ndi-python
+#   (or add ndi-python to this section if you want it in the lockfile)
+#   Then run with: pixi run -e streamer python scripts/run_local_stream.py --ndi
 [feature.streamer.dependencies]
 python = "==3.12"
 
 [feature.streamer.tasks]
-interactive-demo = { cmd = "python scripts/run_local_stream.py", description = "Run the interactive WebRTC streaming demo" }
+interactive-demo = { cmd = "python scripts/run_local_stream.py", description = "Run the interactive WebRTC streaming demo (add --ndi for lowest-latency NDI output to Resolume)" }
 
 [feature.streamer.pypi-dependencies]
 avtr1-renderer = { path = ".", editable = true }

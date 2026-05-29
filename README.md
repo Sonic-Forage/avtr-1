@@ -93,6 +93,24 @@ pixi run build-trt-engines-hubert
 pixi run interactive-demo
 ```
 
+**Beta: Lowest-latency NDI output to Resolume (and other NDI receivers)**
+
+The interactive demo can also emit a native NDI stream (video + the avatar's driving audio) with essentially zero extra latency. This is the recommended path when feeding AVTR-1 into Resolume Arena for VJ / live performance work.
+
+```bash
+# 1. Install the NDI SDK from https://ndi.video (free)
+# 2. On Linux also: sudo apt install avahi-daemon && sudo systemctl enable --now avahi-daemon
+# 3. pip install ndi-python   (after pixi install -e streamer)
+
+pixi run -e streamer python scripts/run_local_stream.py --ndi --ndi-name "AVTR-1"
+```
+
+Then in Resolume: right-click Sources → NDI Sources → select **AVTR-1**.
+
+You can keep the normal WebRTC browser UI open at the same time for conversation control (the NDI feed runs in parallel from the same render pipeline).
+
+This feature lives on the `beta` branch.
+
 
 ### Run offline generation
 

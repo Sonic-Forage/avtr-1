@@ -76,6 +76,7 @@ from avaturn_live_streamer.renderer import create_renderer_client_registry
 from avaturn_live_streamer.runner import run_stream
 from avaturn_live_streamer.types import PixelFormat
 from avaturn_live_streamer.worklets.delayed_event import run_delayed_event_worklet
+from avaturn_live_streamer.worklets.ndi_output import NDIOutputWorklet
 from avaturn_live_streamer.worklets.rendering import RenderingWorklet
 from avaturn_live_streamer.worklets.timeout import TimeoutWorklet
 
@@ -147,6 +148,8 @@ async def _run_session(
     background: str,
     idle_timeout: int,
     max_duration: int,
+    ndi_enabled: bool = False,
+    ndi_source_name: str = "AVTR-1",
 ) -> None:
     cfg = get_config()
     renderer_registry = create_renderer_client_registry(cfg.renderers)
@@ -165,6 +168,19 @@ async def _run_session(
     peer_worklet = LocalRTCWorklet(peer, pixel_format)
     timeout_worklet = TimeoutWorklet(idle_timeout, max_duration)
 
+    worklets: list = [
+        rendering.run,
+        peer_worklet.run,
+        run_delayed_event_worklet,
+        engine_run,
+        timeout_worklet.run,
+    ]
+
+    if ndi_enabled:
+        ndi_worklet = NDIOutputWorklet(source_name=ndi_source_name)
+        worklets.append(ndi_worklet.run)
+        _LOGGER.info("NDI output enabled for this session", source=ndi_source_name)
+
     needs_stop = asyncio.Event()
 
     async def _emit_stop(bus: EventBus, _clock: StreamClocks):
@@ -181,14 +197,8 @@ async def _run_session(
         await bus.publish(Shutdown())
 
     try:
-        await run_stream(
-            rendering.run,
-            peer_worklet.run,
-            run_delayed_event_worklet,
-            engine_run,
-            timeout_worklet.run,
-            _emit_stop,
-        )
+        worklets.append(_emit_stop)
+        await run_stream(*worklets)
     finally:
         await peer.close()
 
@@ -197,6 +207,8 @@ def _make_app(
     *,
     idle_timeout: int,
     max_duration: int,
+    ndi_enabled: bool = False,
+    ndi_source_name: str = "AVTR-1",
 ) -> FastAPI:
     app = FastAPI()
     slot = _SessionSlot()
@@ -350,6 +362,8 @@ def _make_app(
                 background=chosen_background,
                 idle_timeout=idle_timeout,
                 max_duration=max_duration,
+                ndi_enabled=ndi_enabled,
+                ndi_source_name=ndi_source_name,
             )
         )
         slot.attach(task)
@@ -371,11 +385,20 @@ def run_local_stream(
     idle_timeout: Annotated[int, typer.Option(help="Idle timeout (s)")] = 30,
     max_duration: Annotated[int, typer.Option(help="Max session duration (s)")] = 3600,
     log_level: Annotated[_LogLevel, typer.Option()] = _LogLevel.INFO,
+    ndi: Annotated[
+        bool, typer.Option("--ndi", help="Enable NDI video+audio output for lowest-latency delivery to Resolume, vMix, OBS, etc.")
+    ] = False,
+    ndi_name: Annotated[
+        str, typer.Option("--ndi-name", help="NDI source name shown to receivers (pick this in Resolume)")
+    ] = "AVTR-1",
 ) -> None:
     """Start a local WebRTC streaming session server (aiortc-backed).
 
     Opens a localhost UI; pick an engine in the browser and click Start.
     Requires aiortc/av (dev dependencies). Does not use Daily.
+
+    With --ndi you also get a native NDI feed (video + the avatar's audio) that
+    bypasses WebRTC entirely. This is the lowest latency path into Resolume.
     """
     cfg = get_config()
     cfg.logging.level = log_level.value
@@ -393,10 +416,20 @@ def run_local_stream(
     app = _make_app(
         idle_timeout=idle_timeout,
         max_duration=max_duration,
+        ndi_enabled=ndi,
+        ndi_source_name=ndi_name,
     )
-    _LOGGER.info("local-stream server starting", host=host, port=port)
+    _LOGGER.info("local-stream server starting", host=host, port=port, ndi=ndi, ndi_name=ndi_name)
     display_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
     print(f"Open http://{display_host}:{port}/ in your browser (or the host's reachable address).")
+    if ndi:
+        from avaturn_live_streamer.worklets.ndi_output import _is_ndi_available
+        if not _is_ndi_available():
+            print("WARNING: --ndi requested but ndi-python is not installed.")
+            print("   Install the NDI SDK from https://ndi.video, then: pip install ndi-python")
+            print("   The WebRTC path will still work; NDI output will be disabled for this run.")
+        else:
+            print(f"NDI output enabled — look for source '{ndi_name}' in Resolume (or any NDI receiver).")
 
     uvicorn.run(app, host=host, port=port, log_level=log_level.value.lower())
 
