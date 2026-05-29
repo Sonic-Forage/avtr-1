@@ -110,12 +110,14 @@ class NDIOutputWorklet:
                 "NDI output requested but ndi-python is not installed. "
                 "Install the NDI SDK from https://ndi.video then run: pip install ndi-python"
             )
+            bus.ready()   # Must always signal ready, even if we're bailing out
             return
 
         # Initialize the NDI library (safe to call multiple times in theory,
         # but we only do it from this worklet).
         if not ndi.initialize():
             _LOGGER.error("Failed to initialize NDI library")
+            bus.ready()
             return
 
         send_create = ndi.SendCreate()
@@ -129,6 +131,7 @@ class NDIOutputWorklet:
         if self._sender is None:
             _LOGGER.error("Failed to create NDI sender '%s'", self.source_name)
             ndi.destroy()
+            bus.ready()
             return
 
         self._initialized = True
