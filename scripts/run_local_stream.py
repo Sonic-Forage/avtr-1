@@ -45,13 +45,20 @@ def _env_int(name: str, default: int) -> int:
     return int(raw) if raw else default
 
 
-def _start_renderer(port: int) -> subprocess.Popen[bytes]:
+def _start_renderer(port: int, ndi_source_name: str | None = None) -> subprocess.Popen[bytes]:
     env = os.environ.copy()
     # The renderer reads its own settings (AVTR1_LOCAL_STORAGE etc.) from env;
     # don't fight with it. The renderer hardcodes port 8000 in __main__, so we
     # set it via uvicorn here by invoking app:app directly with --port.
     # Disable the LB keep-alive worker -- there is no LB in the local setup.
     env.setdefault("LOAD_BALANCER_URL", "disabled")
+
+    # When the user wants the absolute lowest latency path to Resolume,
+    # tell the renderer to emit NDI directly (bypasses the HTTP hop for video).
+    if ndi_source_name:
+        env["NDI_SOURCE_NAME"] = ndi_source_name
+        LOG.info("Enabling direct renderer NDI output (best latency to Resolume)")
+
     cmd = [
         "pixi", "run", "-e", "default",
         "python", "-m", "uvicorn",
@@ -100,7 +107,7 @@ def _wait_for_health(
     raise TimeoutError(f"renderer /health did not become 200 within {timeout_s:.0f}s; last error: {last_err}")
 
 
-def _start_streamer(host: str, port: int, renderer_port: int) -> subprocess.Popen[bytes]:
+def _start_streamer(host: str, port: int, renderer_port: int, ndi: bool = False, ndi_name: str = "AVTR-1") -> subprocess.Popen[bytes]:
     env = os.environ.copy()
     # Note the double `RENDERERS__` segment: `Config.renderers: RenderersConfig`
     # is itself a settings model with a `renderers` field, so the env path is
@@ -112,6 +119,8 @@ def _start_streamer(host: str, port: int, renderer_port: int) -> subprocess.Pope
         "--host", host,
         "--port", str(port),
     ]
+    if ndi:
+        cmd += ["--ndi", "--ndi-name", ndi_name]
     LOG.info("starting streamer: %s", " ".join(cmd))
     return subprocess.Popen(cmd, env=env)
 
@@ -132,16 +141,24 @@ def _terminate(proc: subprocess.Popen[bytes], name: str, grace_s: float = 20.0) 
 
 
 def main() -> int:
+    import argparse
+
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s orchestrator: %(message)s",
     )
 
+    parser = argparse.ArgumentParser(description="AVTR-1 local interactive orchestrator")
+    parser.add_argument("--ndi", action="store_true", help="Enable lowest-latency NDI output directly from the renderer (best for Resolume)")
+    parser.add_argument("--ndi-name", default="AVTR-1", help="NDI source name")
+    args = parser.parse_args()
+
     host = os.environ.get("STREAMER_HOST", "127.0.0.1")
     port = _env_int("STREAMER_PORT", 7860)
     renderer_port = _env_int("RENDERER_PORT", 8000)
 
-    renderer = _start_renderer(renderer_port)
+    ndi_name = args.ndi_name if args.ndi else None
+    renderer = _start_renderer(renderer_port, ndi_source_name=ndi_name)
     streamer: subprocess.Popen[bytes] | None = None
 
     interrupted = False
@@ -168,7 +185,7 @@ def main() -> int:
             LOG.error("renderer exited with code %d before becoming healthy", renderer.returncode)
             return renderer.returncode or 1
 
-        streamer = _start_streamer(host, port, renderer_port)
+        streamer = _start_streamer(host, port, renderer_port, ndi=bool(ndi_name), ndi_name=args.ndi_name)
         LOG.info("streamer started pid=%d", streamer.pid)
 
         # Wait for either child to exit (or signal).

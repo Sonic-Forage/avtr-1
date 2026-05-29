@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import os
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -37,10 +38,9 @@ from fastapi import FastAPI, HTTPException, Query, Request, UploadFile
 from fastapi.responses import StreamingResponse
 
 from avtr1_renderer.api.load_balancing import keep_alive_worker
-from avtr1_renderer.components.pixel_format import PixelFormat, get_bytes_per_frame
 from avtr1_renderer.avtr1_motion_generator import state_from_safetensors, state_to_safetensors
-from avtr1_renderer.pipeline import Pipeline, TRANSPARENT_BG_ID
-
+from avtr1_renderer.components.pixel_format import PixelFormat, get_bytes_per_frame
+from avtr1_renderer.pipeline import TRANSPARENT_BG_ID, Pipeline
 from avtr1_renderer.types import Chunk, RenderOptions
 from avtr1_renderer.utils.asyncio import run_in_thread
 from avtr1_renderer.utils.cuda_health import CudaHealthChecker
@@ -69,14 +69,18 @@ def _build_chunk(
     fut_n: int,
 ) -> Chunk:
     cur, fut, curl, futl = audio_bytes
-    speech = np.concatenate([
-        _bytes_to_float32(cur, cur_n, "speech_current"),
-        _bytes_to_float32(fut, fut_n, "speech_future"),
-    ])
-    listen = np.concatenate([
-        _bytes_to_float32(curl, cur_n, "listen_current"),
-        _bytes_to_float32(futl, fut_n, "listen_future"),
-    ])
+    speech = np.concatenate(
+        [
+            _bytes_to_float32(cur, cur_n, "speech_current"),
+            _bytes_to_float32(fut, fut_n, "speech_future"),
+        ]
+    )
+    listen = np.concatenate(
+        [
+            _bytes_to_float32(curl, cur_n, "listen_current"),
+            _bytes_to_float32(futl, fut_n, "listen_future"),
+        ]
+    )
     return Chunk(audio_speech=speech, audio_listen=listen)
 
 
@@ -91,6 +95,7 @@ def run_chunk(
     options: RenderOptions,
     cur_n: int,
     fut_n: int,
+    ndi_enabled: bool = False,
 ) -> None:
     """Drive one chunk end-to-end on a worker thread."""
     try:
@@ -109,8 +114,32 @@ def run_chunk(
         next_state, frames_iter = pipeline.process_chunk(avatar, chunk, prev_state, options)
         loop.call_soon_threadsafe(state_fut.set_result, state_to_safetensors(next_state))
 
-        for f in frames_iter:
-            loop.call_soon_threadsafe(send.send_nowait, f.data.tobytes())
+        # --- Direct NDI path (lowest latency to Resolume) ---
+        ndi_sender = None
+        if ndi_enabled:
+            from avtr1_renderer import ndi as renderer_ndi
+
+            ndi_sender = renderer_ndi.get_ndi_sender()
+
+        # Slice the driving audio for this chunk across the 5 output frames.
+        # This is approximate but extremely close and has zero extra latency.
+        current_audio = audio_bytes[0] if audio_bytes[0] else b""
+        n_frames = 5
+        samples_per_frame = len(current_audio) // 2 // n_frames if current_audio else 0
+
+        for frame_idx, f in enumerate(frames_iter):
+            frame_bytes = f.data.tobytes()
+            loop.call_soon_threadsafe(send.send_nowait, frame_bytes)
+
+            if ndi_sender is not None:
+                audio_slice = b""
+                if current_audio and samples_per_frame > 0:
+                    start = frame_idx * samples_per_frame * 2
+                    end = start + samples_per_frame * 2
+                    audio_slice = current_audio[start:end]
+
+                # Send directly from the renderer process — this is the win
+                ndi_sender.send_frame(frame_bytes, audio_bytes=audio_slice)
 
     except BaseException as exc:
         if not state_fut.done():
@@ -127,6 +156,7 @@ async def lifespan(app: FastAPI):
 
     # Auto-discover all portrait PNGs in reference_frames.
     from avtr1_renderer.avtr1_artifact_manager import get_artifact_manager
+
     mgr = get_artifact_manager()
     portraits_dir = Path(mgr.get_artifact_path("reference_frames"))
     avatar_ids = [p.stem for p in sorted(portraits_dir.glob("*.png"))]
@@ -150,8 +180,27 @@ async def lifespan(app: FastAPI):
     app.state.current_samples = mg.chunk_size * mg.frame_len
     app.state.future_samples = mg.future_size * mg.frame_len + mg.audio_shift
     app.state.health = CudaHealthChecker()
+
+    # --- Optional ultra-low-latency NDI output (for Resolume VJ use) ---
+    # Enable by setting NDI_SOURCE_NAME (e.g. "AVTR-1") or NDI_ENABLED=1
+    ndi_source = os.environ.get("NDI_SOURCE_NAME") or os.environ.get("NDI_ENABLED")
+    app.state.ndi_enabled = False
+    if ndi_source:
+        from avtr1_renderer import ndi as renderer_ndi
+
+        effective_name = ndi_source if ndi_source not in ("1", "true", "yes") else "AVTR-1"
+        if renderer_ndi.maybe_enable_ndi(effective_name):
+            app.state.ndi_enabled = True
+            LOG.info("Renderer NDI output enabled (direct path, lowest latency to Resolume)")
+
     async with keep_alive_worker():
         yield
+
+    # Shutdown NDI if it was enabled
+    if getattr(app.state, "ndi_enabled", False):
+        from avtr1_renderer import ndi as renderer_ndi
+
+        renderer_ndi.shutdown_ndi()
 
 
 app = FastAPI(lifespan=lifespan)
@@ -212,6 +261,8 @@ async def process_audio_v3(
     state_fut: asyncio.Future[bytes] = loop.create_future()
     send, recv = anyio.create_memory_object_stream[bytes](max_buffer_size=math.inf)
 
+    ndi_enabled = bool(getattr(request.app.state, "ndi_enabled", False))
+
     run_in_thread(
         run_chunk,
         loop,
@@ -224,6 +275,7 @@ async def process_audio_v3(
         options,
         request.app.state.current_samples,
         request.app.state.future_samples,
+        ndi_enabled,
     )
 
     state_blob = await state_fut
@@ -286,7 +338,9 @@ async def health(request: Request):
 
 class _DropSuccessfulAccess(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
-        status = record.args[4] if isinstance(record.args, tuple) and len(record.args) >= 5 else None
+        status = (
+            record.args[4] if isinstance(record.args, tuple) and len(record.args) >= 5 else None
+        )
         if isinstance(status, int) and 200 <= status < 400:
             return False
         return True
